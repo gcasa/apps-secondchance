@@ -27,16 +27,25 @@ def terrain(x, y):
     return pack("<BH", 76, len(body)) + body
 
 
-def primitive(number, x, y, z, w, d, h, material):
-    data = pack("<16sIB5xBB9fI16x", b"", number, 9, material, 0,
+def primitive(number, x, y, z, w, d, h, material, path=16, profile=1, kind=9):
+    data = pack("<16sIB5xBB9fI16x", b"", number, kind, material, 0,
                 w, d, h, x, y, z, 0, 0, 0, 0)
+    data += pack("<BB15xB6x", 0, path, profile)
     return pack("<IH", 0, len(data)) + data
 
 
 def avatar(number, x, y):
-    header = pack("<I21xBBB3fB", number, 47, 4, 0, .7, .6, 2, 76)
-    motion = pack("<16x3f48x", x, y, 24)
+    uid = agent if number == 5 else uuid.uuid4()
+    header = pack("<IB16s4xBBB3fB", number, 0, uid.bytes,
+                  47, 4, 0, .7, .6, 2, 76)
+    motion = pack("<16x3f32xf12x", x, y, 23.55, .97)
     return header + motion + bytes(31 + 8 + 4 + 3 + 66)
+
+
+def position(x):
+    delta = pack("<IBB16x3f12x4H6x", 5, 0, 1, x, 121, 23.55,
+                 32768, 32768, 32768, 65535)
+    return b"\x0f" + bytes(10) + b"\1" + bytes([len(delta)]) + delta + bytes(2)
 
 
 class Simulator(threading.Thread):
@@ -48,6 +57,9 @@ class Simulator(threading.Thread):
         self.port = self.sock.getsockname()[1]
         self.updates = self.replies = self.pongs = self.acks = 0
         self.sequence = 0
+        self.x = 132
+        self.controls = []
+        self.turned = False
         self.logout = self.ping = False
         self.start()
 
@@ -75,11 +87,16 @@ class Simulator(threading.Thread):
         self.send(b"\x0d" + bytes(10) + b"\x04" + b"".join(objects))
         self.send(b"\x10\x01" + pack("<I", 4))
         self.send(b"\x0c" + bytes(10) + b"\x02" + avatar(5, 130, 116)
-                  + avatar(6, 138, 121))
-        delta = pack("<IBB16x3f12x4H6x", 5, 0, 1, 132, 121, 24,
-                     32768, 32768, 32768, 65535)
-        self.send(b"\x0f" + bytes(10) + b"\1" + bytes([len(delta)])
-                  + delta + bytes(2))
+                  + avatar(6, 135, 119))
+        self.send(position(self.x))
+        ornaments = [primitive(40, 149, 131, 24, 2, 2, 6, 1, 16, 0),
+                     primitive(41, 149, 131, 27, 3, 3, 3, 2, 32, 5)]
+        self.send(b"\x0d" + bytes(10) + b"\2" + b"".join(ornaments))
+        trees = [primitive(50 + i, x, y, 22 + h*.5, 3, 3, h, 7, kind=255)
+                 for i, (x, y, h) in enumerate([(140, 117, 5), (147, 122, 7),
+                                                (152, 116, 6), (146, 115, 8),
+                                                (141, 127, 4)])]
+        self.send(b"\x0d" + bytes(10) + b"\5" + b"".join(trees))
         for i in range(8):
             group = [primitive(10 + i * 3, 106 + 6*i, 146, 24, 5, 6, 7, 3),
                      primitive(11 + i * 3, 106 + 6*i, 146, 28, 6, 7, 1, i),
@@ -107,6 +124,13 @@ class Simulator(threading.Thread):
             elif body.startswith(b"\4" + identity):
                 assert len(body) == 115
                 self.updates += 1
+                flags, = struct.unpack_from("<I", body, 110)
+                self.controls.append(flags)
+                if flags & 1:
+                    self.x += .14
+                    self.send(position(self.x))
+                if flags & 256 and struct.unpack_from("<f", body, 41)[0] > 0:
+                    self.turned = True
             elif body.startswith(b"\1") and len(body) == 6:
                 self.ping = True
                 self.send(b"\2" + body[1:2])

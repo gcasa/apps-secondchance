@@ -7,7 +7,8 @@
 {
   int _socket;
   uint8_t _identity[36];
-  uint32_t _sequence;
+  uint32_t _sequence, _sentControls;
+  double _lastPoll;
   uint32_t _seen[1024];
   NSMutableDictionary *_pending;
   SCScene *_scene;

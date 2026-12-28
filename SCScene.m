@@ -112,7 +112,7 @@ land(SCScene *scene, const uint8_t *p, int n)
               offset + range * 0.5f + factor * sum;
           }
       scene->patches[py][px] = YES;
-      scene->dirty = YES;
+      scene->dirty = scene->landDirty = YES;
     }
 }
 
@@ -140,6 +140,84 @@ vector(float *v, const uint8_t *p)
     v[i] = readFloat(p + 4 * i);
 }
 
+void
+SCPosition(const SCObject *obj, double t, float *out)
+{
+  float fraction = MIN(1., MAX(0., (t - obj->updated) * 10));
+  int i;
+
+  for (i = 0; i < 3; i++)
+    out[i] = obj->previous[i] * (1 - fraction) + obj->position[i] * fraction;
+}
+
+static int
+shape(int path, int profile)
+{
+  profile &= 15;
+  if (path == 0x20 && profile == 5)
+    return SCBall;
+  if (path == 0x10 && profile == 0)
+    return SCCylinder;
+  if (path == 0x10 && profile >= 2 && profile <= 4)
+    return SCPrism;
+  return SCBox;
+}
+
+/* Find the packed path and profile after optional compressed fields. */
+static int
+compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
+{
+  int count, i;
+
+  if (flags & 128)
+    {
+      if (end - p < 12)
+        return SCBox;
+      p += 12;
+    }
+  if (flags & 3)
+    return SCBox;
+  for (i = 0; i < 2; i++)
+    if (flags & (i ? 512 : 4))
+      {
+        const uint8_t *zero = memchr(p, 0, end - p);
+
+        if (!zero || end - zero < (i ? 1 : 5))
+          return SCBox;
+        p = zero + (i ? 1 : 5);
+      }
+  if (flags & 8)
+    {
+      if (end - p < 86)
+        return SCBox;
+      p += 86;
+    }
+  if (p == end)
+    return SCBox;
+  count = *p++;
+  while (count--)
+    {
+      if (end - p < 6 || read32(p + 2) > end - p - 6)
+        return SCBox;
+      p += 6 + read32(p + 2);
+    }
+  if (flags & 16)
+    {
+      if (end - p < 25)
+        return SCBox;
+      p += 25;
+    }
+  if (flags & 256)
+    {
+      const uint8_t *zero = memchr(p, 0, end - p);
+
+      if (!zero)
+        return SCBox;
+      p = zero + 1;
+    }
+  return end - p >= 23 ? shape(p[0], p[16]) : SCBox;
+}
+
 @implementation SCScene
 
 - (id) init
@@ -151,14 +229,44 @@ vector(float *v, const uint8_t *p)
       center[0] = center[1] = 128;
       center[2] = 25;
       water = 20;
+      pitch = .24;
+      distance = 5.2;
     }
   return self;
 }
 
 - (void) dealloc
 {
+  DESTROY(localID);
   DESTROY(objects);
   DEALLOC;
+}
+
+/* Camera centre and an orthonormal at/left/up basis for AgentUpdate. */
+- (void) camera: (float *)camera time: (double)t
+{
+  float angle = heading + orbit;
+  float x = cosf(angle), y = sinf(angle), cp = cosf(pitch), sp = sinf(pitch);
+  const SCObject *obj = localID
+    ? [[objects objectForKey: localID] bytes] : NULL;
+  int i;
+
+  if (obj)
+    SCPosition(obj, t, camera);
+  else
+    memcpy(camera, center, sizeof(center));
+  camera[2] += .38;
+  camera[3] = x * cp;
+  camera[4] = y * cp;
+  camera[5] = -sp;
+  camera[6] = -y;
+  camera[7] = x;
+  camera[8] = 0;
+  camera[9] = x * sp;
+  camera[10] = y * sp;
+  camera[11] = cp;
+  for (i = 0; i < 3; i++)
+    camera[i] -= distance * camera[3 + i];
 }
 
 - (void) readMessage: (int)message bytes: (const uint8_t *)p size: (int)n
@@ -176,8 +284,11 @@ vector(float *v, const uint8_t *p)
       count = *p++;
       while (count-- && end - p >= 4)
         {
-          [objects removeObjectForKey: [NSNumber numberWithUnsignedInt:
-            read32(p)]];
+          NSNumber *key = [NSNumber numberWithUnsignedInt: read32(p)];
+
+          if ([key isEqual: localID])
+            DESTROY(localID);
+          [objects removeObjectForKey: key];
           p += 4;
           dirty = YES;
         }
@@ -212,6 +323,9 @@ vector(float *v, const uint8_t *p)
           vector(obj.position, block + 40);
           vector(obj.rotation, block + 52);
           parent = (read32(block + 64) & 32) != 0;
+          obj.local = obj.kind == 47 && !memcmp(block, agent, 16);
+          if (!parent)
+            obj.shape = compressedShape(block + 84, p, read32(block + 64));
         }
       else if (message == 12)
         {
@@ -221,6 +335,7 @@ vector(float *v, const uint8_t *p)
             return;
           key = [NSNumber numberWithUnsignedInt: read32(p)];
           obj.kind = p[25];
+          obj.local = obj.kind == 47 && !memcmp(p + 5, agent, 16);
           obj.material = p[26];
           vector(obj.scale, p + 28);
           size = p[40];
@@ -229,6 +344,7 @@ vector(float *v, const uint8_t *p)
             return;
           p = motion + size;
           parent = read32(p) != 0;
+          obj.shape = shape(p[8], p[9]);
           p += 31;
           /* Texture, animation, name, data, text, colour, media, particles,
              extra parameters, sound and joint fields. */
@@ -291,6 +407,8 @@ vector(float *v, const uint8_t *p)
         return;
       if (parent)
         {
+          if ([key isEqual: localID])
+            DESTROY(localID);
           [objects removeObjectForKey: key];
           dirty = YES;
           continue;
@@ -301,6 +419,29 @@ vector(float *v, const uint8_t *p)
           break;
       if (i == 3 && ([objects count] < 16384 || [objects objectForKey: key]))
         {
+          const SCObject *old = [[objects objectForKey: key] bytes];
+
+          obj.updated = [NSDate timeIntervalSinceReferenceDate];
+          memcpy(obj.previous, obj.position, sizeof(obj.position));
+          if (obj.kind == 47 && old && old->kind == 47)
+            {
+              float step = hypotf(obj.position[0] - old->position[0],
+                                  obj.position[1] - old->position[1]);
+
+              if (step < 5 && fabs(obj.position[2] - old->position[2]) < 5)
+                {
+                  SCPosition(old, obj.updated, obj.previous);
+                  obj.walkingUntil = step > .005 ? obj.updated + .23
+                                                 : old->walkingUntil;
+                }
+            }
+          if (obj.local)
+            {
+              ASSIGN(localID, key);
+              memcpy(center, obj.position, sizeof(center));
+            }
+          else if ([localID isEqual: key])
+            DESTROY(localID);
           [objects setObject: [NSData dataWithBytes: &obj length: sizeof(obj)]
                      forKey: key];
           dirty = YES;

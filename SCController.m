@@ -335,7 +335,13 @@ trimmed(NSTextField *input)
   [_view setScene: [_simulator scene]];
   [_info setToolTip: [_status stringValue]];
   [_world makeKeyAndOrderFront: self];
+  [_world makeFirstResponder: _view];
   [_window orderOut: self];
+}
+
+- (void) windowDidResignKey: (NSNotification *)note
+{
+  [_view releaseControls];
 }
 
 - (void) tick: (NSTimer *)timer
@@ -349,13 +355,16 @@ trimmed(NSTextField *input)
       [_status setStringValue: error];
       return;
     }
-  if ([_simulator connected] && scene->dirty)
+  if ([_simulator connected])
     {
       if (!_inWorld)
         [self showWorld];
-      [_info setStringValue: [NSString stringWithFormat:
-        @"Connected    |    %lu objects    |    Drag to orbit, scroll to zoom",
-        (unsigned long)[scene->objects count]]];
+      if (scene->dirty)
+        [_info setStringValue: [NSString stringWithFormat:
+          @"%lu objects   |   WASD move    ← → turn    %@    R reset camera",
+          (unsigned long)[scene->objects count],
+          scene->controls & SCFly ? @"Space rise    C descend    F land"
+                                  : @"Space jump    C crouch    F fly"]];
       [_view setNeedsDisplay: YES];
       scene->dirty = NO;
     }

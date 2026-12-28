@@ -47,8 +47,24 @@ and does not accept grid terms on your behalf.
 
 ![Local simulator test region](Documentation/World.png)
 
-Drag in the view to orbit the arrival point. Scroll to zoom. Hover over
-the connection status to see the optional service discovery result.
+The teal figure represents your avatar. The camera follows the position
+reported by the simulator. Movement, collision handling and flight permission
+depend on the simulator. Click the world view to restore keyboard focus.
+
+| Input | Action |
+| --- | --- |
+| W / S or up / down arrows | Move forward or backward |
+| A / D | Strafe left or right |
+| Left / right arrows | Turn the avatar and camera |
+| Space | Jump or rise in flight |
+| C | Crouch or descend in flight |
+| F | Toggle flight |
+| Drag / scroll | Orbit the avatar / zoom |
+| R | Reset the camera behind the avatar |
+
+Releasing a key stops that input. Losing keyboard focus releases held
+movement controls while preserving flight mode. Hover over the status
+line to see the optional service discovery result.
 Click **Log Out** or close the region window to send a logout request
 and return to the login screen. Logout is best effort. The client closes
 the socket without waiting for a reply.
@@ -59,12 +75,18 @@ agent updates. Simulator UDP traffic is unencrypted, even with HTTPS login.
 The client returns to the login screen if the handshake exceeds 20 seconds
 or an established connection receives no packets for 45 seconds.
 
-The renderer decodes standard 16 metre land patches in a 256 metre region
-and displays water at the simulator's reported height. Root objects are
-shaded boxes with server-provided transforms. Avatars use simple block
-figures. Linked child objects, attachments, mesh assets, textures, avatar
-controls and region crossings are outside this initial implementation.
-The screenshot uses synthetic data. Live grid compatibility is unverified.
+The renderer decodes 16 metre land patches in a 256 metre region. It draws
+a shaded landscape, animated water, soft ground shadows, simple trees and
+box, sphere, cylinder and triangular prism approximations. It generates
+grass, wood and masonry textures locally. Avatars use articulated figures
+with a walking cycle driven by position updates. The local avatar also
+has a flight pose. Until the simulator identifies the local avatar, the
+camera and figure use the arrival position.
+
+The app does not reproduce grid-specific avatar appearances, mesh assets,
+attachments, linked children, downloaded textures or simulator animations.
+Region crossings are unsupported. The screenshot shows the synthetic test
+region. Live grid compatibility is unverified.
 
 ## Tests
 
@@ -72,7 +94,9 @@ Run `make check` with Python 3, Xvfb with GLX, xauth and xvfb-run installed.
 The GUI tests use local HTTP and UDP servers and synthetic credentials.
 They exercise authentication, circuit retries, duplicate handshakes,
 acknowledgments, pings, agent updates, terrain and object decoding,
-OpenGL drawing and logout. No Linden Lab credentials are needed.
+OpenGL drawing and logout. Keyboard tests check the outgoing agent control
+flags and rotation, then verify that the client tracks simulator position
+updates. No Linden Lab credentials are needed.
 
 ## Use from Objective-C
 
@@ -91,6 +115,8 @@ user name. Grids with additional viewer requirements may reject login.
 
 ## Protocol references
 
+- [AgentUpdate message](https://wiki.secondlife.com/wiki/AgentUpdate)
+- [Linden Lab control flags](https://github.com/secondlife/viewer/blob/develop/indra/llcommon/indra_constants.h)
 - [Linden Lab UDP message definitions](https://github.com/secondlife/viewer/blob/develop/scripts/messages/message_template.msg)
 - [LLUDP packet layout](https://wiki.secondlife.com/wiki/Packet_Layout)
 - [Land layer packets](https://wiki.secondlife.com/wiki/LayerData)

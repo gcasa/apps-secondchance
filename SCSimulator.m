@@ -133,6 +133,7 @@ networkID(const uint8_t *p)
       return nil;
     }
   _scene = [[SCScene alloc] init];
+  memcpy(_scene->agent, _identity, 16);
   _pending = [[NSMutableDictionary alloc] init];
   _started = _received = _retry = _ping = now();
   write32(_identity + 32, code);
@@ -206,15 +207,19 @@ networkID(const uint8_t *p)
 - (void) updateAgent
 {
   uint8_t data[114] = {0};
+  float camera[12];
+  float z = sinf(_scene->heading * .5);
   int i;
 
   memcpy(data, _identity, 32);
-  for (i = 0; i < 3; i++)
-    {
-      writeFloat(data + 57 + 4 * i, _scene->center[i]);
-      writeFloat(data + 69 + 16 * i, 1);
-    }
+  writeFloat(data + 40, z);
+  writeFloat(data + 52, z);
+  [_scene camera: camera time: [NSDate timeIntervalSinceReferenceDate]];
+  for (i = 0; i < 12; i++)
+    writeFloat(data + 57 + 4 * i, camera[i]);
   writeFloat(data + 105, 192);
+  _sentControls = _scene->controls;
+  write32(data + 109, _sentControls);
   [self send: AgentUpdate data: data length: sizeof(data) reliable: NO];
 }
 
@@ -249,6 +254,7 @@ networkID(const uint8_t *p)
             RELEASE(name);
             if (isfinite(water) && fabs(water) < 65536)
               _scene->water = water;
+            _scene->landDirty = YES;
             _scene->dirty = YES;
             _handshake = YES;
             [self acceptAck: 1];
@@ -267,7 +273,15 @@ networkID(const uint8_t *p)
                 if (!isfinite(pos[i]) || fabs(pos[i]) > 65536)
                   return;
               }
-            memcpy(_scene->center, pos, sizeof(pos));
+            if (!_scene->localID)
+              memcpy(_scene->center, pos, sizeof(pos));
+            if (n >= 56)
+              {
+                float x = readFloat(p + 44), y = readFloat(p + 48);
+
+                if (isfinite(x) && isfinite(y) && (x || y))
+                  _scene->heading = atan2f(y, x);
+              }
             _scene->dirty = YES;
             _arrived = YES;
             [self throttle];
@@ -418,7 +432,16 @@ networkID(const uint8_t *p)
         }
       _retry = t;
     }
-  if (_arrived && t - _update > 1)
+  if (_arrived)
+    {
+      int turn = !!(_scene->controls & SCTurnLeft)
+               - !!(_scene->controls & SCTurnRight);
+
+      _scene->heading = remainder(_scene->heading
+        + turn * 2.4 * MIN(.1, t - _lastPoll), 2 * M_PI);
+    }
+  _lastPoll = t;
+  if (_arrived && (_scene->controls != _sentControls || t - _update >= .05))
     {
       [self updateAgent];
       _update = t;

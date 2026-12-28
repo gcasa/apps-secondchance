@@ -32,6 +32,19 @@
            @"Unexpected status %@", [_status stringValue]);
 }
 
+- (void) press: (unichar)key down: (BOOL)down
+{
+  NSString *text = [NSString stringWithCharacters: &key length: 1];
+  NSEvent *event = [NSEvent keyEventWithType: down ? NSKeyDown : NSKeyUp
+    location: NSZeroPoint modifierFlags: 0 timestamp: 0
+    windowNumber: [_world windowNumber] context: nil characters: text
+    charactersIgnoringModifiers: text isARepeat: NO keyCode: 0];
+
+  [_world sendEvent: event];
+  [[NSRunLoop currentRunLoop] runUntilDate:
+    [NSDate dateWithTimeIntervalSinceNow: .14]];
+}
+
 - (void) runTests: (NSString *)grid
 {
   NSAssert([[_url stringValue] hasPrefix: @"https://login.agni."], @"Agni");
@@ -60,13 +73,17 @@
     [NSDate dateWithTimeIntervalSinceNow: 3.6]];
   NSAssert([_simulator connected] && [_world isVisible], @"No world");
   NSAssert([[_simulator region] isEqual: @"Harbor"], @"Region name");
-  NSAssert([[_simulator scene]->objects count] == 29, @"Object updates");
+  NSAssert([[_simulator scene]->objects count] == 36, @"Object updates");
   {
     NSData *data = [[_simulator scene]->objects objectForKey:
       [NSNumber numberWithInt: 5]];
     const SCObject *avatar = [data bytes];
 
-    NSAssert(avatar && avatar->position[0] == 132, @"Avatar movement");
+    NSAssert(avatar && avatar->local && avatar->position[0] == 132,
+             @"Local avatar identification");
+    data = [[_simulator scene]->objects objectForKey:
+      [NSNumber numberWithInt: 41]];
+    NSAssert(((const SCObject *)[data bytes])->shape == SCBall, @"Sphere");
   }
   NSAssert([[_status stringValue] rangeOfString:
             @"GetTexture, MapLayer"].length,
@@ -79,7 +96,29 @@
   NSAssert(glGetString(GL_VERSION) != NULL, @"No GL context");
   NSAssert(glGetError() == GL_NO_ERROR, @"GL rendering error");
   [[NSRunLoop currentRunLoop] runUntilDate:
-    [NSDate dateWithTimeIntervalSinceNow: 2]];
+    [NSDate dateWithTimeIntervalSinceNow: .4]];
+  NSAssert([_world firstResponder] == _view, @"World keyboard focus");
+  [self press: ' ' down: YES];
+  [self press: ' ' down: NO];
+  [self press: 'w' down: YES];
+  [self press: 'w' down: NO];
+  NSAssert([_simulator scene]->center[0] > 132, @"Simulator position");
+  [self press: NSLeftArrowFunctionKey down: YES];
+  [self press: NSLeftArrowFunctionKey down: NO];
+  [self press: 'f' down: YES];
+  [self press: 'f' down: NO];
+  [self press: ' ' down: YES];
+  [self press: ' ' down: NO];
+  [self press: 'f' down: YES];
+  [self press: 'f' down: NO];
+  [self press: 's' down: YES];
+  [self press: 'd' down: YES];
+  [self press: 's' down: NO];
+  [self press: 'd' down: NO];
+  [self press: 'a' down: YES];
+  [_view releaseControls];
+  [[NSRunLoop currentRunLoop] runUntilDate:
+    [NSDate dateWithTimeIntervalSinceNow: .22]];
   [_world performClose: nil];
   NSAssert(!_simulator && [_window isVisible], @"Logout failed");
   [_caps setState: NSOffState];

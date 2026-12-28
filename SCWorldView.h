@@ -7,10 +7,12 @@
 @interface SCWorldView : NSOpenGLView
 {
   SCScene *_scene;
-  float _yaw, _pitch, _distance;
+  unsigned int _landList, _maps[3];
+  BOOL _flightKey;
 }
 
 - (void) setScene: (SCScene *)scene;
+- (void) releaseControls;
 
 @end
 

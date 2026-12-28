@@ -8,7 +8,7 @@ APP_NAME = GridTests
 ENTRY = Tests/GUI.m
 endif
 $(APP_NAME)_OBJC_FILES = $(ENTRY) SCController.m SCGridClient.m SCScene.m \
-  SCSimulator.m SCWorldView.m
+  SCSimulator.m SCWorldView.m SCAvatar.m
 ADDITIONAL_OBJCFLAGS += $(shell pkg-config --cflags libcurl libxml-2.0)
 $(APP_NAME)_GUI_LIBS = -lcurl -lxml2 -lGL -lGLU
 

@@ -82,6 +82,10 @@ with http.server.HTTPServer(("127.0.0.1", 0), Grid) as server:
     (fields,), method = rpc.loads(calls[3][2])
     assert fields["last"] == "Resident" and fields["start"] == "last"
     sim.join(2)
+    assert sim.turned and sim.x > 132
+    expected = {1, 2, 4, 8, 10, 16, 256, 8192, 8208}
+    assert expected <= set(sim.controls), sim.controls
+    assert sim.controls[-1] == 0
     assert sim.logout and sim.updates >= 2 and sim.replies == 1
     assert sim.ping and sim.pongs == 1 and sim.acks == 3
     server.shutdown()
