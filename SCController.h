@@ -3,14 +3,18 @@
 
 #import <AppKit/AppKit.h>
 
-@class SCSimulator, SCWorldView;
+@class SCSimulator, SCWorldView, SCAssets, SCTools, SCGridClient;
 
 @interface SCController : NSObject
 {
   NSWindow *_window;
   NSWindow *_world;
   SCWorldView *_view;
-  SCSimulator *_simulator;
+  SCSimulator *_simulator, *_nextSimulator;
+  SCAssets *_assets;
+  SCTools *_tools;
+  SCGridClient *_client;
+  double _lastAssetTick;
   NSTimer *_timer;
   BOOL _inWorld;
   NSObject *_attempt;

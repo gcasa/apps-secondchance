@@ -5,5 +5,6 @@
 #include <GL/glu.h>
 
 void SCDrawAvatar(GLUquadric *mesh, const SCObject *obj, double time,
-                  BOOL flying);
+                  BOOL flying, GLuint *layers, NSArray *animations,
+                  NSData *appearance, SCScene *scene);
 

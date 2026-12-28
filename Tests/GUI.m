@@ -2,6 +2,7 @@
    SPDX-License-Identifier: GPL-3.0-only */
 
 #import "SCController.h"
+#import "SCTools.h"
 #import "SCSimulator.h"
 #import "SCWorldView.h"
 #include <GL/gl.h>
@@ -43,6 +44,91 @@
   [_world sendEvent: event];
   [[NSRunLoop currentRunLoop] runUntilDate:
     [NSDate dateWithTimeIntervalSinceNow: .14]];
+}
+
+- (void) exerciseTools
+{
+  float v[] = {128,128,24};
+  NSDate *timeout;
+  NSNumber *number = [NSNumber numberWithInt: 3];
+  SCScene *scene = [_simulator scene];
+  NSPopUpButton *section;
+  NSTextField *input;
+  int i;
+
+  NSAssert([scene->assets count] == 2, @"Mesh and texture");
+  NSAssert(!SCDecodeMesh([NSData data]), @"Empty mesh");
+  NSAssert(!SCDecodeTexture([NSData data]), @"Empty texture");
+  NSAssert([scene->motions count] == 1, @"Skeletal animation");
+  NSAssert([_simulator->wearables count] == 1, @"Wearable slots");
+  {
+    SCObject obj;
+    NSData *linked = [scene->objects objectForKey:
+      [NSNumber numberWithInt: 11]];
+
+    [linked getBytes: &obj];
+    NSAssert(obj.parent == 10 && SCWorldObject(scene, &obj), @"Linked child");
+    NSAssert(obj.position[0] == 106 && obj.position[2] == 28,
+             @"Parent translation");
+    [[scene->objects objectForKey: [NSNumber numberWithInt: 12]]
+      getBytes: &obj];
+    NSAssert(obj.parent == 5 && SCWorldObject(scene, &obj), @"Attachment");
+  }
+  NSAssert([scene->appearances count] == 1, @"Avatar bake");
+  NSAssert([_simulator->friends count] && [_simulator->groups count],
+           @"Contacts and groups");
+  NSAssert([_simulator->regions objectForKey: @"Island"], @"Map reply");
+  NSAssert([[_simulator->history description] rangeOfString: @"Ada"].length,
+           @"Incoming chat");
+  [_tools show: self];
+  section = [_tools valueForKey: @"section"];
+  input = [_tools valueForKey: @"input"];
+  for (i = 0; i < 10; i++)
+    {
+      [section selectItemAtIndex: i];
+      [section sendAction: [section action] to: [section target]];
+      if (i <= 2)
+        {
+          [[input window] makeFirstResponder: nil];
+          [input setStringValue: @"Howdy"];
+          [input sendAction: [input action] to: [input target]];
+        }
+      [[NSRunLoop currentRunLoop] runUntilDate:
+        [NSDate dateWithTimeIntervalSinceNow: .12]];
+    }
+  NSAssert([_simulator->items count] == 1, @"Inventory capability");
+  {
+    NSDictionary *entry = [[_simulator->items allValues] objectAtIndex: 0];
+
+    [_simulator inventory: @"Wear" item: entry name: nil];
+    [_simulator inventory: @"New folder" item: nil name: @"Fixture"];
+    [_simulator inventory: @"Attach" item: entry name: nil];
+    [_simulator inventory: @"Detach" item: entry name: nil];
+  }
+  [_simulator select: number];
+  [_simulator action: @"Touch" vector: v];
+  [_simulator action: @"Sit" vector: v];
+  [_simulator action: @"Build box" vector: v];
+  [_simulator action: @"Move" vector: v];
+  [[NSRunLoop currentRunLoop] runUntilDate:
+    [NSDate dateWithTimeIntervalSinceNow: .3]];
+  [_simulator action: @"Stand" vector: v];
+  [_simulator teleportX: 1 y: 1 position: v];
+  timeout = [NSDate dateWithTimeIntervalSinceNow: 5];
+  while (![[_simulator region] isEqual: @"Island"]
+         && [timeout timeIntervalSinceNow] > 0)
+    [[NSRunLoop currentRunLoop] runUntilDate:
+      [NSDate dateWithTimeIntervalSinceNow: .1]];
+  NSAssert([[_simulator region] isEqual: @"Island"], @"Region transfer");
+  [_simulator search: @""];
+  timeout = [NSDate dateWithTimeIntervalSinceNow: 5];
+  while (![[_simulator region] isEqual: @"Marina"]
+         && [timeout timeIntervalSinceNow] > 0)
+    [[NSRunLoop currentRunLoop] runUntilDate:
+      [NSDate dateWithTimeIntervalSinceNow: .1]];
+  NSAssert([[_simulator region] isEqual: @"Marina"], @"Region crossing");
+  [[NSRunLoop currentRunLoop] runUntilDate:
+    [NSDate dateWithTimeIntervalSinceNow: .4]];
 }
 
 - (void) runTests: (NSString *)grid
@@ -119,6 +205,7 @@
   [_view releaseControls];
   [[NSRunLoop currentRunLoop] runUntilDate:
     [NSDate dateWithTimeIntervalSinceNow: .22]];
+  [self exerciseTools];
   [_world performClose: nil];
   NSAssert(!_simulator && [_window isVisible], @"Logout failed");
   [_caps setState: NSOffState];
@@ -159,9 +246,35 @@ main(int argc, char **argv)
         fprintf(stderr, "GNUstep GUI backend required\n");
         return 1;
       }
+    /* Keep the virtual display independent of any desktop icon manager. */
+    {
+      NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+      NSMutableDictionary *domain =
+        [NSMutableDictionary dictionaryWithDictionary:
+        [defaults volatileDomainForName: NSArgumentDomain]];
+
+      [domain setObject: @"NO" forKey: @"GSUseIconManager"];
+      [defaults removeVolatileDomainForName: NSArgumentDomain];
+      [defaults setVolatileDomain: domain forName: NSArgumentDomain];
+    }
     [NSApplication sharedApplication];
+#ifdef SC_WEBRTC
+    extern BOOL SCVoiceLoopback(void);
+
+    if (!SCVoiceLoopback())
+      {
+        NSLog(@"WebRTC audio loopback failed");
+        exit(1);
+      }
+    NSLog(@"WebRTC audio loopback passed");
+#endif
     [controller applicationDidFinishLaunching: nil];
-    [controller runTests: [NSString stringWithUTF8String: argv[1]]];
+    NS_DURING
+      [controller runTests: [NSString stringWithUTF8String: argv[1]]];
+    NS_HANDLER
+      NSLog(@"Test failure %@", localException);
+      exit(1);
+    NS_ENDHANDLER
     RELEASE(controller);
   LEAVE_POOL
   curl_global_cleanup();

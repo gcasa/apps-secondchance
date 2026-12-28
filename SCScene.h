@@ -19,7 +19,10 @@ typedef struct
   float previous[3];
   double updated, walkingUntil;
   unsigned char kind, material, shape;
-  BOOL local;
+  uint8_t uuid[16], texture[16], sculpt[16], sculptType;
+  uint32_t parent;
+  uint8_t attachment;
+  BOOL local, sitting;
 } SCObject;
 
 /* Region-local coordinates in metres. All updates run on the GUI thread. */
@@ -32,7 +35,11 @@ void SCPosition(const SCObject *obj, double t, float *out);
   uint32_t controls;
   float heading, orbit, pitch, distance;
   float center[3];
-  NSNumber *localID;
+  NSNumber *localID, *selected;
+  NSMutableDictionary *appearances, *animations, *assets, *textures;
+  NSMutableDictionary *motions, *starts;
+  float sun[3], phase, dayLength, drawDistance;
+  BOOL simulatorSun, reflections;
   float water;
   float heights[256][256];
   BOOL patches[16][16];
@@ -44,4 +51,8 @@ void SCPosition(const SCObject *obj, double t, float *out);
 - (void) readMessage: (int)message bytes: (const uint8_t *)p size: (int)n;
 
 @end
+
+BOOL SCWorldObject(SCScene *scene, SCObject *obj);
+NSNumber *SCRay(SCScene *scene, const float *origin, const float *dir,
+                float *limit, BOOL solidOnly);
 

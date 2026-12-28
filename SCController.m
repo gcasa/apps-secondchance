@@ -5,6 +5,7 @@
 #import "SCGridClient.h"
 #import "SCSimulator.h"
 #import "SCWorldView.h"
+#import "SCTools.h"
 
 @interface SCBanner : NSView
 
@@ -87,8 +88,20 @@ trimmed(NSTextField *input)
 
 @implementation SCController
 
+- (void) stopServices
+{
+  [_tools stop];
+  [_assets stop];
+  DESTROY(_tools);
+  DESTROY(_assets);
+}
+
 - (void) dealloc
 {
+  [[NSNotificationCenter defaultCenter] removeObserver: self];
+  [self stopServices];
+  DESTROY(_nextSimulator);
+  DESTROY(_client);
   [_world setDelegate: nil];
   DESTROY(_world);
   DESTROY(_simulator);
@@ -113,6 +126,9 @@ trimmed(NSTextField *input)
            keyEquivalent: @"v"];
   [edit addItemWithTitle: @"Select All" action: @selector(selectAll:)
            keyEquivalent: @"a"];
+  [menu addItemWithTitle: @"World tools" action: @selector(showTools:)
+           keyEquivalent: @"t"];
+  [[menu itemWithTitle: @"World tools"] setTarget: self];
   [menu addItemWithTitle: @"Log Out" action: @selector(disconnect:)
            keyEquivalent: @"l"];
   [[menu itemWithTitle: @"Log Out"] setTarget: self];
@@ -157,7 +173,7 @@ trimmed(NSTextField *input)
   _start = field(view, NSMakeRect(126, 165, 370, 26), NO);
   [_start setStringValue: @"last"];
   [_start setToolTip: @"Enter last, home, or uri:Region&128&128&25"];
-  _caps = checkBox(view, @"List available simulator services after login", 128);
+  _caps = checkBox(view, @"Show available services after login", 128);
   _status = label(view, @"", NSMakeRect(24, 14, 340, 90));
   [[_status cell] setWraps: YES];
   _login = AUTORELEASE([[NSButton alloc]
@@ -274,11 +290,16 @@ trimmed(NSTextField *input)
     return;
   [_timer invalidate];
   _timer = nil;
+  [self stopServices];
+  [_nextSimulator leaveRegion];
+  DESTROY(_nextSimulator);
   [_simulator logout];
   DESTROY(_simulator);
+  DESTROY(_client);
   DESTROY(_attempt);
   _inWorld = NO;
   [_view setScene: nil];
+  [_view clearGLContext];
   [_world orderOut: self];
   [self setBusy: NO];
   [_status setStringValue: @"Disconnected."];
@@ -296,7 +317,25 @@ trimmed(NSTextField *input)
 {
   [_timer invalidate];
   _timer = nil;
+  [self stopServices];
+  [_nextSimulator leaveRegion];
   [_simulator logout];
+}
+
+- (void) showTools: (id)sender
+{
+  if (_inWorld)
+    [_tools show: self];
+}
+
+- (void) selection: (NSNotification *)note
+{
+  NSNumber *key = [[note userInfo] objectForKey: @"id"];
+
+  [_simulator select: key];
+  if (key)
+    [_simulator record: [NSString stringWithFormat:
+      @"Selected object %@. Open Build & interact for actions.", key]];
 }
 
 - (void) showWorld
@@ -318,8 +357,17 @@ trimmed(NSTextField *input)
         initWithFrame: NSMakeRect(0, 46, 840, 514)]);
       [_view setAutoresizingMask: NSViewWidthSizable | NSViewHeightSizable];
       [content addSubview: _view];
-      _info = label(content, @"", NSMakeRect(14, 12, 700, 22));
+      [[NSNotificationCenter defaultCenter] addObserver: self
+        selector: @selector(selection:) name: @"SCSelection" object: _view];
+      _info = label(content, @"", NSMakeRect(14, 12, 582, 22));
       [_info setAutoresizingMask: NSViewWidthSizable];
+      logout = AUTORELEASE([[NSButton alloc]
+        initWithFrame: NSMakeRect(600, 7, 118, 32)]);
+      [logout setTitle: @"World tools"];
+      [logout setAutoresizingMask: NSViewMinXMargin];
+      [logout setTarget: self];
+      [logout setAction: @selector(showTools:)];
+      [content addSubview: logout];
       logout = AUTORELEASE([[NSButton alloc]
         initWithFrame: NSMakeRect(724, 7, 104, 32)]);
       [logout setTitle: @"Log Out"];
@@ -332,8 +380,13 @@ trimmed(NSTextField *input)
   [_world setTitle: [NSString stringWithFormat: @"SecondChance  —  %@",
     [_simulator region] ? [_simulator region] : @"Region"]];
   _inWorld = YES;
+  _assets = [[SCAssets alloc] initWithSimulator: _simulator];
+  _tools = [[SCTools alloc] initWithSimulator: _simulator assets: _assets];
   [_view setScene: [_simulator scene]];
-  [_info setToolTip: [_status stringValue]];
+  if ([_caps state] == NSOnState)
+    [_info setToolTip: [_status stringValue]];
+  else
+    [_info setToolTip: @"Open World tools for chat, maps and inventory."];
   [_world makeKeyAndOrderFront: self];
   [_world makeFirstResponder: _view];
   [_window orderOut: self];
@@ -344,12 +397,93 @@ trimmed(NSTextField *input)
   [_view releaseControls];
 }
 
+- (void) discover: (NSDictionary *)request
+{
+  ENTER_POOL
+    NSArray *names = [NSArray arrayWithObjects: @"EventQueueGet",
+      @"GetTexture", @"GetMesh2", @"GetDisplayNames", @"FetchInventory2",
+      @"MapLayer", @"ViewerAsset", @"FetchInventoryDescendents2",
+      @"ProvisionVoiceAccountRequest", @"VoiceSignalingRequest", nil];
+    SCGridClient *client = [request objectForKey: @"client"];
+    NSError *error = nil;
+    NSDictionary *map = [client capabilities: names
+      forSession: [request objectForKey: @"session"] error: &error];
+    NSMutableArray *found = [NSMutableArray array];
+    NSEnumerator *items = [names objectEnumerator];
+    NSString *name, *message;
+
+    while ((name = [items nextObject]))
+      if ([[map objectForKey: name] length])
+        [found addObject: name];
+    message = map ? [found componentsJoinedByString: @", "]
+                  : [error localizedDescription];
+    if (![message length])
+      message = @"No requested services available.";
+    [self performSelectorOnMainThread: @selector(services:)
+      withObject: [NSDictionary dictionaryWithObjectsAndKeys:
+        [@"Simulator services\n" stringByAppendingString: message], @"message",
+        [request objectForKey: @"attempt"], @"attempt", map, @"map", nil]
+      waitUntilDone: NO];
+  LEAVE_POOL
+}
+
+- (void) startDiscovery
+{
+  NSDictionary *job = [NSDictionary dictionaryWithObjectsAndKeys:
+    _attempt, @"attempt", _client, @"client",
+    _simulator->login, @"session", nil];
+
+  _simulator->allowHTTP = [_http state] == NSOnState;
+  [NSThread detachNewThreadSelector: @selector(discover:)
+                          toTarget: self withObject: job];
+}
+
+- (void) transition
+{
+  if (!_nextSimulator && _simulator->destination)
+    {
+      _nextSimulator = [[SCSimulator alloc]
+        initWithSession: _simulator->destination];
+      DESTROY(_simulator->destination);
+      if (!_nextSimulator)
+        [_simulator record: @"Invalid destination simulator."];
+    }
+  if (_nextSimulator)
+    {
+      NSString *error = [_nextSimulator poll];
+
+      if (error)
+        {
+          [_simulator record: error];
+          [_nextSimulator leaveRegion];
+          DESTROY(_nextSimulator);
+        }
+      else if ([_nextSimulator connected])
+        {
+          [self stopServices];
+          [_simulator leaveRegion];
+          [_nextSimulator->history addObjectsFromArray: _simulator->history];
+          [_nextSimulator record: @"Entered new region."];
+          DESTROY(_simulator);
+          _simulator = _nextSimulator;
+          _nextSimulator = nil;
+          DESTROY(_attempt);
+          _attempt = [[NSObject alloc] init];
+          [self startDiscovery];
+          [self showWorld];
+        }
+    }
+}
+
 - (void) tick: (NSTimer *)timer
 {
-  NSString *error = [_simulator poll];
+  NSString *error;
+
+  [self transition];
+  error = [_simulator poll];
   SCScene *scene = [_simulator scene];
 
-  if (error)
+  if (error && !_nextSimulator)
     {
       [self disconnect: self];
       [_status setStringValue: error];
@@ -359,6 +493,12 @@ trimmed(NSTextField *input)
     {
       if (!_inWorld)
         [self showWorld];
+      if ([NSDate timeIntervalSinceReferenceDate] >= _lastAssetTick)
+        {
+          [_assets tick];
+          _lastAssetTick = [NSDate timeIntervalSinceReferenceDate] + .25;
+        }
+      [_tools refresh];
       if (scene->dirty)
         [_info setStringValue: [NSString stringWithFormat:
           @"%lu objects   |   WASD move    ← → turn    %@    R reset camera",
@@ -387,6 +527,8 @@ trimmed(NSTextField *input)
       [_status setStringValue: @"Invalid or unavailable simulator endpoint."];
       return;
     }
+  ASSIGN(_client, [result objectForKey: @"client"]);
+  [self startDiscovery];
   [_login setTitle: @"Cancel"];
   [_login setEnabled: YES];
   _timer = [NSTimer timerWithTimeInterval: 1.0 / 30 target: self
@@ -400,8 +542,10 @@ trimmed(NSTextField *input)
 {
   if (!_simulator || [result objectForKey: @"attempt"] != _attempt)
     return;
-  [_status setStringValue: [result objectForKey: @"message"]];
-  [_info setToolTip: [_status stringValue]];
+  ASSIGN(_simulator->capabilities, [result objectForKey: @"map"]);
+  if ([_caps state] == NSOnState)
+    [_status setStringValue: [result objectForKey: @"message"]];
+  [_info setToolTip: [result objectForKey: @"message"]];
 }
 
 - (void) connect: (NSDictionary *)request
@@ -422,34 +566,8 @@ trimmed(NSTextField *input)
       message = [error localizedDescription];
     [self performSelectorOnMainThread: @selector(finished:)
       withObject: [NSDictionary dictionaryWithObjectsAndKeys:
-        message, @"message", session, @"session", nil] waitUntilDone: NO];
-    if (session && [[request objectForKey: @"caps"] boolValue])
-      {
-        NSArray *names = [NSArray arrayWithObjects: @"EventQueueGet",
-          @"GetTexture", @"GetMesh2", @"GetDisplayNames",
-          @"FetchInventory2", @"MapLayer", nil];
-        NSDictionary *map = [client capabilities: names forSession: session
-                                           error: &error];
-        NSMutableArray *found = [NSMutableArray array];
-        NSEnumerator *items = [names objectEnumerator];
-        NSString *name;
-
-        while ((name = [items nextObject]))
-          if ([[map objectForKey: name] length])
-            [found addObject: name];
-        message = @"Simulator services";
-        if (!map)
-          message = [NSString stringWithFormat: @"%@\n%@", message,
-                              [error localizedDescription]];
-        else
-          message = [NSString stringWithFormat: @"%@\n%@", message,
-            [found count] ? [found componentsJoinedByString: @", "]
-                          : @"No requested services available."];
-        [self performSelectorOnMainThread: @selector(services:)
-        withObject: [NSDictionary dictionaryWithObjectsAndKeys:
-          message, @"message", [request objectForKey: @"attempt"], @"attempt",
-          nil] waitUntilDone: NO];
-      }
+        message, @"message", client, @"client", session, @"session", nil]
+      waitUntilDone: NO];
   LEAVE_POOL
 }
 

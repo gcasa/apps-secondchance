@@ -9,6 +9,7 @@
   SCScene *_scene;
   unsigned int _landList, _maps[3];
   BOOL _flightKey;
+  NSPoint _down;
 }
 
 - (void) setScene: (SCScene *)scene;

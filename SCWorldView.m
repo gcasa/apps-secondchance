@@ -3,6 +3,8 @@
 
 #import "SCWorldView.h"
 #import "SCAvatar.h"
+#import "SCAssets.h"
+#import "SCProtocol.h"
 #include <GL/gl.h>
 #include <GL/glu.h>
 #include <math.h>
@@ -89,12 +91,128 @@ box(const float *scale)
           int vertical = i <= 1 ? 1 : 2;
           const GLfloat *v = corners[sides[i][j]];
 
-          glTexCoord2f(v[horizontal] * scale[horizontal] / 3,
-                       v[vertical] * scale[vertical] / 3);
+          glTexCoord2f(.5 + v[horizontal] * scale[horizontal] / 3,
+                       .5 + v[vertical] * scale[vertical] / 3);
           glVertex3fv(v);
         }
     }
   glEnd();
+}
+
+static const SCImage *
+imageFor(SCScene *scene, const uint8_t *uuid)
+{
+  NSData *data;
+  const SCImage *image;
+
+  if (!memcmp(uuid, (uint8_t[16]){0}, 16))
+    return NULL;
+  data = [scene->assets objectForKey: SCUUID(uuid)];
+  if ([data length] < sizeof(SCImage))
+    return NULL;
+  image = [data bytes];
+  if (!image->width || !image->height || image->width > 1024
+      || image->height > 1024 || [data length] != sizeof(SCImage)
+      + 4 * image->width * image->height)
+    return NULL;
+  return image;
+}
+
+static GLuint
+texture(SCScene *scene, const uint8_t *uuid)
+{
+  const SCImage *image = imageFor(scene, uuid);
+  GLuint name;
+  NSString *key;
+
+  if (!image)
+    return 0;
+  key = SCUUID(uuid);
+  name = [[scene->textures objectForKey: key] unsignedIntValue];
+  if (!name || !glIsTexture(name))
+    {
+      glGenTextures(1, &name);
+      glBindTexture(GL_TEXTURE_2D, name);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      gluBuild2DMipmaps(GL_TEXTURE_2D, GL_RGBA, image->width, image->height,
+                        GL_RGBA, GL_UNSIGNED_BYTE, image->pixels);
+      [scene->textures setObject: [NSNumber numberWithUnsignedInt: name]
+                          forKey: key];
+    }
+  return name;
+}
+
+static void
+triangle(const SCVertex *a, const SCVertex *b, const SCVertex *c)
+{
+  float u[3], v[3], n[3];
+  const SCVertex *points[] = {a,b,c};
+  int i;
+
+  for (i = 0; i < 3; i++)
+    {
+      u[i] = b->position[i] - a->position[i];
+      v[i] = c->position[i] - a->position[i];
+    }
+  for (i = 0; i < 3; i++)
+    n[i] = u[(i+1)%3]*v[(i+2)%3] - u[(i+2)%3]*v[(i+1)%3];
+  glNormal3fv(n);
+  for (i = 0; i < 3; i++)
+    {
+      glTexCoord2fv(points[i]->uv);
+      glVertex3fv(points[i]->position);
+    }
+}
+
+static BOOL
+geometry(SCScene *scene, const SCObject *obj)
+{
+  unsigned x, y, i;
+
+  if (!obj->sculptType)
+    return NO;
+  if (obj->sculptType == 5)
+    {
+      NSString *uid = SCUUID(obj->sculpt);
+      NSData *data = [scene->assets objectForKey: uid];
+      const SCVertex *v = [data bytes];
+
+      if (![data length] || [data length] % (3 * sizeof(SCVertex)))
+        return NO;
+      glBegin(GL_TRIANGLES);
+      for (i = 0; i < [data length]/sizeof(SCVertex); i += 3)
+        triangle(v+i, v+i+1, v+i+2);
+      glEnd();
+    }
+  else
+    {
+      const SCImage *image = imageFor(scene, obj->sculpt);
+      SCVertex grid[33][33];
+
+      if (!image)
+        return NO;
+      glBegin(GL_TRIANGLES);
+      for (y = 0; y <= 32; y++)
+        for (x = 0; x <= 32; x++)
+          {
+            SCVertex *v = &grid[y][x];
+            unsigned col = x*(image->width-1)/32;
+            unsigned row = y*(image->height-1)/32;
+
+            for (i = 0; i < 3; i++)
+              v->position[i] = image->pixels[4*(row*image->width+col)+i]
+                             / 255.f - .5;
+            v->uv[0] = x/32.f;
+            v->uv[1] = y/32.f;
+            if (x && y)
+              {
+                triangle(&grid[y-1][x-1], &grid[y-1][x], v);
+                triangle(&grid[y-1][x-1], v, &grid[y][x-1]);
+              }
+          }
+      glEnd();
+    }
+  return YES;
 }
 
 static void
@@ -117,12 +235,37 @@ drawObject(GLUquadric *mesh, SCScene *scene, const SCObject *obj,
   else if (length > .0001)
     glRotatef(asin(MIN(length, 1)) * 360 / M_PI, q[0], q[1], q[2]);
   if (obj->kind == 47)
-    SCDrawAvatar(mesh, obj, t, obj->local && (scene->controls & SCFly));
+    {
+      NSString *uid = SCUUID(obj->uuid);
+      NSData *appearance = [scene->appearances objectForKey: uid];
+      NSArray *animations = [scene->animations objectForKey: uid];
+      GLuint layers[3] = {0};
+      int i;
+
+      if ([appearance length] >= 48)
+        for (i = 0; i < 3; i++)
+          layers[i] = texture(scene, (const uint8_t *)[appearance bytes]+i*16);
+      SCDrawAvatar(mesh, obj, t, obj->local && (scene->controls & SCFly),
+                   layers, animations, appearance, scene);
+    }
   else
     {
+      GLuint map = texture(scene, obj->texture);
+
       glScalef(obj->scale[0], obj->scale[1], obj->scale[2]);
       glColor3fv(material[obj->material & 7]);
-      if (obj->kind == 255 || obj->kind == 111)
+      if (map)
+        {
+          glEnable(GL_TEXTURE_2D);
+          glBindTexture(GL_TEXTURE_2D, map);
+          glColor3f(1,1,1);
+          gluQuadricTexture(mesh, GL_TRUE);
+        }
+      if (geometry(scene, obj))
+        {
+          /* The mesh replaces the primitive proxy. */
+        }
+      else if (obj->kind == 255 || obj->kind == 111)
         tree(mesh);
       else if (obj->shape == SCBall)
         gluSphere(mesh, .5, 24, 16);
@@ -140,15 +283,16 @@ drawObject(GLUquadric *mesh, SCScene *scene, const SCObject *obj,
         }
       else
         {
-          if (obj->material == 3 || obj->material == 0)
+          if (!map && (obj->material == 3 || obj->material == 0))
             {
               glEnable(GL_TEXTURE_2D);
               glBindTexture(GL_TEXTURE_2D,
                             maps[obj->material == 3 ? WoodMap : StoneMap]);
             }
-          box(obj->scale);
-          glDisable(GL_TEXTURE_2D);
+          box(map ? (float[]){3,3,3} : obj->scale);
         }
+      glDisable(GL_TEXTURE_2D);
+      gluQuadricTexture(mesh, GL_FALSE);
     }
   glPopMatrix();
 }
@@ -238,7 +382,7 @@ shadow(SCScene *scene, const SCObject *obj, double t)
 }
 
 static void
-sky(float pitch)
+sky(float pitch, float day)
 {
   float horizon = MIN(.98, tanf(pitch) * 1.92);
 
@@ -250,15 +394,15 @@ sky(float pitch)
   glMatrixMode(GL_MODELVIEW);
   glLoadIdentity();
   glBegin(GL_QUAD_STRIP);
-  glColor3f(.97,.84,.68);
+  glColor3f(.06+.91*day,.09+.75*day,.18+.5*day);
   glVertex2f(-1,-1);
   glVertex2f(1,-1);
   glVertex2f(-1,horizon);
   glVertex2f(1,horizon);
-  glColor3f(.46,.77,.9);
+  glColor3f(.03+.43*day,.05+.72*day,.12+.78*day);
   glVertex2f(-1,horizon + .32);
   glVertex2f(1,horizon + .32);
-  glColor3f(.12,.44,.76);
+  glColor3f(.02+.1*day,.02+.42*day,.09+.67*day);
   glVertex2f(-1,horizon + 1);
   glVertex2f(1,horizon + 1);
   glEnd();
@@ -266,7 +410,7 @@ sky(float pitch)
 }
 
 static void
-water(SCScene *scene, const float *camera, double time)
+water(SCScene *scene, const float *camera, double time, float day)
 {
   float z = scene->water;
   float phase = fmod(time, 2 * M_PI);
@@ -274,8 +418,11 @@ water(SCScene *scene, const float *camera, double time)
 
   GLfloat fog[] = {.58,.79,.84,1};
 
+  fog[0] *= day;
+  fog[1] *= day;
+  fog[2] *= day;
   glFogfv(GL_FOG_COLOR, fog);
-  glColor4f(.04,.43,.56,.84);
+  glColor4f(.04,.09+.34*day,.16+.4*day,.76);
   glBegin(GL_QUADS);
   glVertex3f(-640,-640,z);
   glVertex3f(896,-640,z);
@@ -351,6 +498,20 @@ movement(unichar key)
 
 - (void) setScene: (SCScene *)scene
 {
+  if (_scene && [_scene->textures count])
+    {
+      NSEnumerator *list = [_scene->textures objectEnumerator];
+      NSNumber *number;
+
+      [[self openGLContext] makeCurrentContext];
+      while ((number = [list nextObject]))
+        {
+          GLuint name = [number unsignedIntValue];
+
+          glDeleteTextures(1, &name);
+        }
+      [_scene->textures removeAllObjects];
+    }
   ASSIGN(_scene, scene);
   _flightKey = NO;
   if (scene)
@@ -416,7 +577,29 @@ movement(unichar key)
 
 - (void) mouseDown: (NSEvent *)event
 {
+  _down = [event locationInWindow];
   [[self window] makeFirstResponder: self];
+}
+
+- (void) mouseUp: (NSEvent *)event
+{
+  NSPoint mouse = [event locationInWindow];
+  NSPoint p = [self convertPoint: mouse fromView: nil];
+  NSSize size = [self bounds].size;
+  float ray[3], camera[12], limit = 512;
+  int i;
+  NSNumber *hit;
+
+  if (!_scene || hypot(mouse.x-_down.x, mouse.y-_down.y) > 4 || !size.height)
+    return;
+  [_scene camera: camera time: [NSDate timeIntervalSinceReferenceDate]];
+  for (i = 0; i < 3; i++)
+    ray[i] = camera[3+i] + .52057 / size.height *
+      ((size.width - 2*p.x)*camera[6+i] + (2*p.y - size.height)*camera[9+i]);
+  hit = SCRay(_scene, camera, ray, &limit, NO);
+  [[NSNotificationCenter defaultCenter] postNotificationName: @"SCSelection"
+    object: self userInfo: hit ? [NSDictionary dictionaryWithObject: hit
+      forKey: @"id"] : nil];
 }
 
 - (void) mouseDragged: (NSEvent *)event
@@ -440,14 +623,18 @@ movement(unichar key)
 {
   NSSize size = [self bounds].size;
   GLfloat light[] = {-.6,-.4,1,0};
-  GLfloat ambient[] = {.4,.42,.49,1};
+  GLfloat ambient[] = {.49,.51,.57,1};
   GLfloat sun[] = {.83,.78,.68,1};
   GLfloat haze[] = {.97,.84,.68,1};
   float camera[12];
   double t = [NSDate timeIntervalSinceReferenceDate];
   NSEnumerator *items;
   NSData *item;
+  NSNumber *key;
   GLUquadric *mesh;
+
+  float day;
+  int i;
 
   if (!_scene || size.height < 1 || size.width < 1)
     return;
@@ -455,7 +642,17 @@ movement(unichar key)
   [[self openGLContext] makeCurrentContext];
   glViewport(0, 0, size.width, size.height);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-  sky(_scene->pitch);
+  day = MAX(0, MIN(1, .26 + 1.2 * sin(_scene->phase)));
+  sky(_scene->pitch, day);
+  light[0] = cosf(_scene->phase);
+  light[1] = _scene->sun[1] - .3;
+  light[2] = MAX(.1, sinf(_scene->phase));
+  for (i = 0; i < 3; i++)
+    {
+      ambient[i] *= .33 + .67 * day;
+      sun[i] *= day;
+      haze[i] *= .12 + .88 * day;
+    }
   glMatrixMode(GL_PROJECTION);
   glLoadIdentity();
   gluPerspective(55, size.width / size.height, .1, 800);
@@ -467,7 +664,7 @@ movement(unichar key)
   glFogi(GL_FOG_MODE, GL_LINEAR);
   glFogfv(GL_FOG_COLOR, haze);
   glFogf(GL_FOG_START, _scene->distance + 24);
-  glFogf(GL_FOG_END, _scene->distance + 190);
+  glFogf(GL_FOG_END, _scene->distance + _scene->drawDistance);
   glEnable(GL_NORMALIZE);
   glEnable(GL_COLOR_MATERIAL);
   glEnable(GL_LIGHTING);
@@ -491,19 +688,63 @@ movement(unichar key)
   glCallList(_landList);
   glDisable(GL_TEXTURE_2D);
   mesh = gluNewQuadric();
-  items = [_scene->objects objectEnumerator];
-  while ((item = [items nextObject]))
-    if (visible([item bytes], camera, size.width / size.height))
-      drawObject(mesh, _scene, [item bytes], t, _maps);
+  items = [_scene->objects keyEnumerator];
+  while ((key = [items nextObject]))
+    {
+      SCObject obj;
+
+      [[_scene->objects objectForKey: key] getBytes: &obj];
+      if (!SCWorldObject(_scene, &obj)
+          || !visible(&obj, camera, size.width / size.height))
+        continue;
+      drawObject(mesh, _scene, &obj, t, _maps);
+      if ([key isEqual: _scene->selected])
+        {
+          glDisable(GL_LIGHTING);
+          glColor3f(1,.76,.09);
+          glPushMatrix();
+          glTranslatef(obj.position[0],obj.position[1],obj.position[2]);
+          glScalef(obj.scale[0]+.05,obj.scale[1]+.05,obj.scale[2]+.05);
+          glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+          box(obj.scale);
+          glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+          glPopMatrix();
+          glEnable(GL_LIGHTING);
+        }
+    }
   if (!_scene->localID)
     {
       SCObject local = {0};
 
+      memcpy(local.uuid, _scene->agent, 16);
       local.kind = 47;
       local.local = YES;
       memcpy(local.position, _scene->center, sizeof(local.position));
       local.scale[2] = 1.86;
       drawObject(mesh, _scene, &local, t, _maps);
+    }
+  if (_scene->reflections && camera[2] > _scene->water)
+    {
+      GLdouble plane[] = {0,0,1,-_scene->water};
+
+      glPushMatrix();
+      glTranslatef(0,0,2*_scene->water);
+      glScalef(1,1,-1);
+      glClipPlane(GL_CLIP_PLANE0, plane);
+      glEnable(GL_CLIP_PLANE0);
+      items = [_scene->objects objectEnumerator];
+      while ((item = [items nextObject]))
+        {
+          SCObject obj;
+
+          [item getBytes: &obj];
+          if (SCWorldObject(_scene, &obj)
+              && obj.position[2] + obj.scale[2]*.5 > _scene->water
+              && visible(&obj, camera, size.width/size.height))
+            drawObject(mesh, _scene, &obj, t, _maps);
+        }
+      glDisable(GL_CLIP_PLANE0);
+      glPopMatrix();
     }
   gluDeleteQuadric(mesh);
   glDisable(GL_LIGHTING);
@@ -512,9 +753,10 @@ movement(unichar key)
   glDepthMask(GL_FALSE);
   items = [_scene->objects objectEnumerator];
   while ((item = [items nextObject]))
-    if (visible([item bytes], camera, size.width / size.height))
+    if (!((const SCObject *)[item bytes])->parent
+        && visible([item bytes], camera, size.width / size.height))
       shadow(_scene, [item bytes], t);
-  water(_scene, camera, t);
+  water(_scene, camera, t, day);
   glDepthMask(GL_TRUE);
   glDisable(GL_BLEND);
   [[self openGLContext] flushBuffer];

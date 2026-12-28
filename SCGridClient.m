@@ -2,6 +2,7 @@
    SPDX-License-Identifier: GPL-3.0-only */
 
 #import "SCGridClient.h"
+#import "SCProtocol.h"
 #import <GNUstepBase/NSData+GNUstepBase.h>
 #include <curl/curl.h>
 #include <libxml/parser.h>
@@ -49,23 +50,22 @@ receiveData(char *bytes, size_t size, size_t count, void *context)
   return length;
 }
 
-/* The caller owns the returned document. Refuse redirects so credentials
-   are only submitted to the chosen login endpoint. */
-static xmlDocPtr
-postXML(NSString *url, NSString *body, const char *type, NSError **error)
+static NSData *
+request(NSString *url, NSString *body, const char *type, NSError **error)
 {
   NSMutableData *data = [NSMutableData data];
   CURL *curl = curl_easy_init();
   struct curl_slist *headers = curl_slist_append(NULL, type);
   CURLcode status = CURLE_FAILED_INIT;
   long code = 0;
-  xmlDocPtr doc;
+
 
   if (curl && headers)
     {
       curl_easy_setopt(curl, CURLOPT_URL, [url UTF8String]);
       curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-      curl_easy_setopt(curl, CURLOPT_POSTFIELDS, [body UTF8String]);
+      if (body)
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, [body UTF8String]);
       curl_easy_setopt(curl, CURLOPT_USERAGENT, "SecondChance/0.1");
       curl_easy_setopt(curl, CURLOPT_TIMEOUT, 45L);
       curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
@@ -87,6 +87,25 @@ postXML(NSString *url, NSString *body, const char *type, NSError **error)
       failure(error, [NSString stringWithFormat: @"HTTP %ld", code]);
       return NULL;
     }
+  return data;
+}
+
+NSData *
+SCRequest(NSString *url, NSString *post, BOOL allowHTTP)
+{
+  if (![url isKindOfClass: [NSString class]] || !validURL(url, allowHTTP))
+    return nil;
+  return request(url, post, "Content-Type: application/llsd+xml", NULL);
+}
+
+static xmlDocPtr
+postXML(NSString *url, NSString *body, const char *type, NSError **error)
+{
+  NSData *data = request(url, body, type, error);
+  xmlDocPtr doc;
+
+  if (!data)
+    return NULL;
   doc = xmlReadMemory([data bytes], (int)[data length], NULL, NULL,
                       XML_PARSE_NONET | XML_PARSE_NOERROR
                       | XML_PARSE_NOWARNING);
@@ -99,8 +118,8 @@ postXML(NSString *url, NSString *body, const char *type, NSError **error)
   return doc;
 }
 
-static NSString *
-escaped(NSString *value)
+NSString *
+SCXML(NSString *value)
 {
   xmlChar *bytes = xmlEncodeSpecialChars(NULL, BAD_CAST [value UTF8String]);
   NSString *result = [NSString stringWithUTF8String: (const char *)bytes];
@@ -138,6 +157,81 @@ content(xmlNodePtr node)
   return result;
 }
 
+/* Decode the scalar, list and map forms used by XML-RPC and LLSD. */
+static id
+decode(xmlNodePtr node, int depth)
+{
+  xmlNodePtr item;
+  BOOL rpc = named(node, "struct");
+
+  if (!node || depth > 24)
+    return nil;
+  if (named(node, "array"))
+    {
+      NSMutableArray *values = [NSMutableArray array];
+
+      if (child(node, "data"))
+        node = child(node, "data");
+      for (item = xmlFirstElementChild(node); item;
+           item = xmlNextElementSibling(item))
+        {
+          id value = decode(item, depth + 1);
+
+          if (value)
+            [values addObject: value];
+        }
+      return values;
+    }
+  if (named(node, "map") || rpc)
+    {
+      NSMutableDictionary *map = [NSMutableDictionary dictionary];
+
+      for (item = xmlFirstElementChild(node); item;
+           item = xmlNextElementSibling(item))
+        {
+          xmlNodePtr key = rpc ? child(item, "name") : item;
+          id value;
+
+          if (!rpc)
+            item = xmlNextElementSibling(item);
+          if (!key || !item)
+            return nil;
+          value = decode(rpc ? child(item, "value") : item, depth + 1);
+          if (value)
+            [map setObject: value forKey: content(key)];
+        }
+      return map;
+    }
+  if (named(node, "value") && xmlFirstElementChild(node))
+    return decode(xmlFirstElementChild(node), depth + 1);
+  if (named(node, "binary"))
+    return AUTORELEASE([[NSData alloc]
+      initWithBase64EncodedString: content(node)
+      options: NSDataBase64DecodingIgnoreUnknownCharacters]);
+  return content(node);
+}
+
+id
+SCParseLLSD(NSData *data)
+{
+  xmlDocPtr doc;
+  xmlNodePtr root;
+  id value = nil;
+
+  if (![data length])
+    return nil;
+  doc = xmlReadMemory([data bytes], [data length], NULL, NULL,
+                      XML_PARSE_NONET | XML_PARSE_NOERROR
+                      | XML_PARSE_NOWARNING);
+  if (!doc)
+    return nil;
+  root = xmlDocGetRootElement(doc);
+  if (!doc->intSubset && !doc->extSubset && named(root, "llsd"))
+    value = decode(xmlFirstElementChild(root), 0);
+  xmlFreeDoc(doc);
+  return value;
+}
+
 static NSDictionary *
 loginFields(xmlDocPtr doc, NSString **challenge, NSError **error)
 {
@@ -163,7 +257,15 @@ loginFields(xmlDocPtr doc, NSString **challenge, NSError **error)
       if (!key || !value)
         continue;
       type = xmlFirstElementChild(value);
-      if (!type || named(type, "string") || named(type, "boolean")
+      if (named(type, "array"))
+        {
+          NSString *name = content(key);
+
+          if ([name isEqual: @"inventory-root"] || [name isEqual: @"buddy-list"]
+              || [name isEqual: @"inventory-skeleton"])
+            [fields setObject: decode(type, 0) forKey: name];
+        }
+      else if (!type || named(type, "string") || named(type, "boolean")
           || named(type, "i4") || named(type, "int") || named(type, "i8"))
         [fields setObject: content(type ? type : value) forKey: content(key)];
     }
@@ -276,7 +378,7 @@ digest(NSString *string)
   while ((key = [keys nextObject]))
     [body appendFormat: @"<member><name>%@</name><value><string>%@"
                          @"</string></value></member>",
-                         key, escaped([fields objectForKey: key])];
+                         key, SCXML([fields objectForKey: key])];
   [body appendString:
     @"<member><name>agree_to_tos</name><value><boolean>0</boolean>"
     @"</value></member><member><name>read_critical</name>"
@@ -284,6 +386,8 @@ digest(NSString *string)
     @"<member><name>last_exec_event</name><value><int>0</int></value></member>"
     @"<member><name>options</name><value><array><data>"
     @"<value><string>inventory-root</string></value>"
+    @"<value><string>inventory-skeleton</string></value>"
+    @"<value><string>buddy-list</string></value>"
     @"</data></array></value></member>"];
   /* Only send a one-time code if this endpoint requests MFA. */
   do
@@ -292,8 +396,8 @@ digest(NSString *string)
         @"<member><name>token</name><value><string>%@</string></value>"
         @"</member><member><name>mfa_hash</name><value><string>%@"
         @"</string></value></member></struct></value></param></params>"
-        @"</methodCall>", retry ? escaped(token) : @"",
-        retry ? escaped(challenge) : @""];
+        @"</methodCall>", retry ? SCXML(token) : @"",
+        retry ? SCXML(challenge) : @""];
       doc = postXML(_endpoint, request, "Content-Type: text/xml", error);
       if (!doc)
         return nil;
@@ -321,7 +425,7 @@ digest(NSString *string)
   if (!validURL(url, _allowHTTP))
     return failure(error, @"Missing or disallowed seed URL");
   while ((name = [items nextObject]))
-    [body appendFormat: @"<string>%@</string>", escaped(name)];
+    [body appendFormat: @"<string>%@</string>", SCXML(name)];
   [body appendString: @"</array></llsd>"];
   doc = postXML(url, body, "Content-Type: application/llsd+xml", error);
   if (!doc)

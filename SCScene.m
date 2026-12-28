@@ -150,6 +150,162 @@ SCPosition(const SCObject *obj, double t, float *out)
     out[i] = obj->previous[i] * (1 - fraction) + obj->position[i] * fraction;
 }
 
+static void
+extras(SCObject *obj, const uint8_t *p, const uint8_t *end)
+{
+  int count;
+
+  if (p >= end)
+    return;
+  count = *p++;
+  while (count--)
+    {
+      uint32_t size;
+      int type;
+
+      if (end - p < 6)
+        return;
+      type = read16(p);
+      size = read32(p + 2);
+      p += 6;
+      if (size > end - p)
+        return;
+      if ((type == 0x30 || type == 0x60) && size >= 17)
+        {
+          memcpy(obj->sculpt, p, 16);
+          obj->sculptType = p[16] & 7;
+        }
+      p += size;
+    }
+}
+
+/* Compose transforms without scaling child offsets. Limit cyclic links. */
+static void
+rotate(float *v, const float *q, float w)
+{
+  float t[3];
+  int i;
+
+  for (i = 0; i < 3; i++)
+    t[i] = 2 * (q[(i+1)%3]*v[(i+2)%3] - q[(i+2)%3]*v[(i+1)%3]);
+  for (i = 0; i < 3; i++)
+    v[i] += w*t[i] + q[(i+1)%3]*t[(i+2)%3] - q[(i+2)%3]*t[(i+1)%3];
+}
+
+static float
+scalar(const float *q)
+{
+  return sqrtf(MAX(0, 1-q[0]*q[0]-q[1]*q[1]-q[2]*q[2]));
+}
+
+BOOL
+SCWorldObject(SCScene *scene, SCObject *obj)
+{
+  int depth = 0;
+
+  while (obj->parent)
+    {
+      NSNumber *key = [NSNumber numberWithUnsignedInt: obj->parent];
+      const SCObject *root = [[scene->objects objectForKey: key] bytes];
+      float *b = obj->rotation;
+      const float *a;
+      float w, s, q[3], sign;
+      int i;
+
+      if (!root || ++depth > 12)
+        return NO;
+      if (root->kind == 47)
+        {
+          float height = root->scale[2];
+          float offset[3] = {0,0,.15*height};
+
+          switch (obj->attachment)
+            {
+              case 2: case 11: case 12: case 15: case 16: case 17:
+                offset[2] = .41*height;
+                break;
+              case 5: case 6:
+                offset[1] = (obj->attachment == 5 ? .16 : -.16)*height;
+                offset[2] = -.11*height;
+                break;
+              case 7: case 8:
+                offset[1] = (obj->attachment == 7 ? .05 : -.05)*height;
+                offset[2] = -.45*height;
+                break;
+              case 9:
+                offset[0] = -.1*height;
+                break;
+              default:
+                break;
+            }
+          for (i = 0; i < 3; i++)
+            {
+              obj->position[i] += offset[i];
+              obj->previous[i] += offset[i];
+            }
+        }
+      a = root->rotation;
+      w = scalar(a);
+      s = scalar(b);
+      sign = w*s < a[0]*b[0] + a[1]*b[1] + a[2]*b[2] ? -1 : 1;
+      rotate(obj->position, a, w);
+      rotate(obj->previous, a, w);
+      for (i = 0; i < 3; i++)
+        {
+          obj->position[i] += root->position[i];
+          obj->previous[i] += root->position[i];
+          q[i] = sign * (w*b[i] + s*a[i] + a[(i+1)%3]*b[(i+2)%3]
+                        - a[(i+2)%3]*b[(i+1)%3]);
+        }
+      memcpy(b, q, sizeof(q));
+      obj->parent = root->parent;
+    }
+  return YES;
+}
+
+/* Return the closest bounding box hit along a unit ray. */
+NSNumber *
+SCRay(SCScene *scene, const float *origin, const float *dir, float *limit,
+      BOOL solidOnly)
+{
+  NSEnumerator *keys = [scene->objects keyEnumerator];
+  NSNumber *key, *hit = nil;
+
+  while ((key = [keys nextObject]))
+    {
+      SCObject obj;
+      float start = 0, end = *limit;
+      int i;
+
+      [[scene->objects objectForKey: key] getBytes: &obj];
+      if (obj.local || (solidOnly && (obj.kind == 47 || obj.parent))
+          || !SCWorldObject(scene, &obj))
+        continue;
+      for (i = 0; i < 3; i++)
+        {
+          float diff = obj.position[i] - origin[i];
+          float half = obj.scale[i] * .5;
+
+          if (fabsf(dir[i]) < .00001)
+            {
+              if (fabsf(diff) > half)
+                break;
+              continue;
+            }
+          start = MAX(start, diff/dir[i] - half/fabsf(dir[i]));
+          end = MIN(end, diff/dir[i] + half/fabsf(dir[i]));
+          if (start > end)
+            break;
+        }
+      if (i == 3 && start > .01 && start < *limit)
+        {
+          hit = key;
+          *limit = start;
+        }
+    }
+  return hit;
+}
+
 static int
 shape(int path, int profile)
 {
@@ -165,7 +321,8 @@ shape(int path, int profile)
 
 /* Find the packed path and profile after optional compressed fields. */
 static int
-compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
+compressedShape(SCObject *obj, const uint8_t *p, const uint8_t *end,
+                unsigned flags)
 {
   int count, i;
 
@@ -174,6 +331,13 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
       if (end - p < 12)
         return SCBox;
       p += 12;
+    }
+  if (flags & 32)
+    {
+      if (end - p < 4)
+        return SCBox;
+      obj->parent = read32(p);
+      p += 4;
     }
   if (flags & 3)
     return SCBox;
@@ -194,6 +358,7 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
     }
   if (p == end)
     return SCBox;
+  extras(obj, p, end);
   count = *p++;
   while (count--)
     {
@@ -215,6 +380,8 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
         return SCBox;
       p = zero + 1;
     }
+  if (end - p >= 43 && read32(p + 23) >= 16)
+    memcpy(obj->texture, p + 27, 16);
   return end - p >= 23 ? shape(p[0], p[16]) : SCBox;
 }
 
@@ -226,6 +393,16 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
   if (self)
     {
       objects = [[NSMutableDictionary alloc] init];
+      appearances = [[NSMutableDictionary alloc] init];
+      animations = [[NSMutableDictionary alloc] init];
+      motions = [[NSMutableDictionary alloc] init];
+      starts = [[NSMutableDictionary alloc] init];
+      textures = [[NSMutableDictionary alloc] init];
+      assets = [[NSMutableDictionary alloc] init];
+      simulatorSun = reflections = YES;
+      dayLength = 14400;
+      phase = 1.1;
+      drawDistance = 192;
       center[0] = center[1] = 128;
       center[2] = 25;
       water = 20;
@@ -238,6 +415,13 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
 - (void) dealloc
 {
   DESTROY(localID);
+  DESTROY(selected);
+  DESTROY(appearances);
+  DESTROY(animations);
+  DESTROY(assets);
+  DESTROY(motions);
+  DESTROY(starts);
+  DESTROY(textures);
   DESTROY(objects);
   DEALLOC;
 }
@@ -251,8 +435,10 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
     ? [[objects objectForKey: localID] bytes] : NULL;
   int i;
 
-  if (obj)
-    SCPosition(obj, t, camera);
+  SCObject world;
+
+  if (obj && (world = *obj, SCWorldObject(self, &world)))
+    SCPosition(&world, t, camera);
   else
     memcpy(camera, center, sizeof(center));
   camera[2] += .38;
@@ -265,8 +451,15 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
   camera[9] = x * sp;
   camera[10] = y * sp;
   camera[11] = cp;
-  for (i = 0; i < 3; i++)
-    camera[i] -= distance * camera[3 + i];
+  {
+    float dir[] = {-camera[3], -camera[4], -camera[5]};
+    float limit = distance;
+
+    if (SCRay(self, camera, dir, &limit, YES))
+      limit = MAX(.15, limit - .2);
+    for (i = 0; i < 3; i++)
+      camera[i] += limit * dir[i];
+  }
 }
 
 - (void) readMessage: (int)message bytes: (const uint8_t *)p size: (int)n
@@ -303,7 +496,6 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
       SCObject obj = {0};
       NSNumber *key;
       int i, size;
-      BOOL parent = NO;
 
       if (message == 13)
         {
@@ -318,14 +510,14 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
           p = block + size;
           key = [NSNumber numberWithUnsignedInt: read32(block + 16)];
           obj.kind = block[20];
+          obj.attachment = (block[21] << 4) | (block[21] >> 4);
           obj.material = block[26];
           vector(obj.scale, block + 28);
           vector(obj.position, block + 40);
           vector(obj.rotation, block + 52);
-          parent = (read32(block + 64) & 32) != 0;
+          memcpy(obj.uuid, block, 16);
           obj.local = obj.kind == 47 && !memcmp(block, agent, 16);
-          if (!parent)
-            obj.shape = compressedShape(block + 84, p, read32(block + 64));
+          obj.shape = compressedShape(&obj, block + 84, p, read32(block + 64));
         }
       else if (message == 12)
         {
@@ -334,7 +526,9 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
           if (end - p < 41)
             return;
           key = [NSNumber numberWithUnsignedInt: read32(p)];
+          memcpy(obj.uuid, p + 5, 16);
           obj.kind = p[25];
+          obj.attachment = (p[4] << 4) | (p[4] >> 4);
           obj.local = obj.kind == 47 && !memcmp(p + 5, agent, 16);
           obj.material = p[26];
           vector(obj.scale, p + 28);
@@ -343,9 +537,11 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
           if (end - motion < size + 31)
             return;
           p = motion + size;
-          parent = read32(p) != 0;
+          obj.parent = read32(p);
           obj.shape = shape(p[8], p[9]);
           p += 31;
+          if (end - p >= 18 && read16(p) >= 16)
+            memcpy(obj.texture, p + 2, 16);
           /* Texture, animation, name, data, text, colour, media, particles,
              extra parameters, sound and joint fields. */
           if (!skipField(&p, end, 2) || !skipField(&p, end, 1)
@@ -354,7 +550,10 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
             return;
           p += 4;
           if (!skipField(&p, end, 1) || !skipField(&p, end, 1)
-              || !skipField(&p, end, 1) || end - p < 66)
+              || p >= end || end - p < 1 + *p)
+            return;
+          extras(&obj, p + 1, p + 1 + *p);
+          if (!skipField(&p, end, 1) || end - p < 66)
             return;
           p += 66;
           if (size == 60 || size == 76)
@@ -405,14 +604,7 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
         }
       else
         return;
-      if (parent)
-        {
-          if ([key isEqual: localID])
-            DESTROY(localID);
-          [objects removeObjectForKey: key];
-          dirty = YES;
-          continue;
-        }
+      obj.sitting = obj.parent && obj.kind == 47;
       for (i = 0; i < 3; i++)
         if (!(fabs(obj.position[i]) < 65536 && obj.scale[i] > 0
               && obj.scale[i] <= 4096 && fabs(obj.rotation[i]) <= 1))
@@ -438,7 +630,10 @@ compressedShape(const uint8_t *p, const uint8_t *end, unsigned flags)
           if (obj.local)
             {
               ASSIGN(localID, key);
-              memcpy(center, obj.position, sizeof(center));
+              SCObject resolved = obj;
+
+              if (SCWorldObject(self, &resolved))
+                memcpy(center, resolved.position, sizeof(center));
             }
           else if ([localID isEqual: key])
             DESTROY(localID);

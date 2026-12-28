@@ -1,6 +1,7 @@
 # Gregory Casamento <greg.casamento@gmail.com>
 # SPDX-License-Identifier: GPL-3.0-only
 
+import assets
 import socket
 import struct
 import uuid
@@ -28,9 +29,24 @@ def terrain(x, y):
 
 
 def primitive(number, x, y, z, w, d, h, material, path=16, profile=1, kind=9):
-    data = pack("<16sIB5xBB9fI16x", b"", number, kind, material, 0,
-                w, d, h, x, y, z, 0, 0, 0, 0)
-    data += pack("<BB15xB6x", 0, path, profile)
+    parent = {11: 10, 12: 5}.get(number)
+    data = pack("<16sIB5xBB9fI16x", uuid.uuid4().bytes, number,
+                kind, material, 0,
+                w, d, h, x, y, z, 0, 0, 0, 32 if parent else 0)
+    if parent:
+        coords = (0, 0, 4) if parent == 10 else (0, -.18, .06)
+        dims = (6, 7, 1) if parent == 10 else (.1, .1, .1)
+        data = data[:28] + pack("<6f", *dims, *coords) + data[52:]
+        data += pack("<I", parent)
+    if number in (10, 13):
+        uid = assets.mesh if number == 10 else assets.texture
+        data += pack("<BHI16sB", 1, 0x30, 17, uid.bytes,
+                     5 if number == 10 else 3)
+    else:
+        data += bytes(1)
+    data += pack("<B15xB6x", path, profile)
+    if number == 3:
+        data += pack("<I16sB", 17, assets.texture.bytes, 0)
     return pack("<IH", 0, len(data)) + data
 
 
@@ -49,7 +65,9 @@ def position(x):
 
 
 class Simulator(threading.Thread):
-    def __init__(self):
+    def __init__(self, second=False):
+        self.second = second
+        self.messages = set()
         super().__init__(daemon=True)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(("127.0.0.1", 0))
@@ -71,6 +89,8 @@ class Simulator(threading.Thread):
 
     def region(self):
         handshake = low(148) + bytes(5) + b"\x07Harbor\0" + bytes(17)
+        if self.second:
+            handshake = handshake.replace(b"Harbor", self.second)
         handshake += pack("<f", 20) + bytes(236)
         packet = self.send(handshake.replace(b"\0", b"\0\1"), 0xc0)
         self.sock.sendto(packet, self.peer)
@@ -104,20 +124,65 @@ class Simulator(threading.Thread):
             self.send(b"\x0d" + bytes(10) + b"\3" + b"".join(group))
         # Truncated zero run must not break the circuit.
         self.send(b"\0", 0x80)
+        self.send(b"\x14" + agent.bytes + b"\1" + assets.animation.bytes
+                  + pack("<I", 1) + bytes(2))
+        self.send(low(382) + identity + bytes(4) + b"\1" + assets.item.bytes
+                  + assets.texture.bytes + b"\4")
+        self.send(low(139) + b"\4Ada\0" + bytes(47) + b"\6\0Hello\0")
+        self.send(low(158) + agent.bytes + pack("<BH16sBB", 0, 17,
+                  assets.texture.bytes, 0, 0))
+        self.send(low(236) + b"\1" + assets.friend.bytes + b"\4Ada\0\4Ray\0")
+        self.send(low(409) + agent.bytes + bytes(4) + b"\1" +
+                  pack("<HH", 1, 1) + b"\7Island\0" + bytes(23))
 
     def run(self):
         # Simulate the loss of the first UseCircuitCode packet.
+        self.sock.settimeout(30)
         first, self.peer = self.sock.recvfrom(2048)
         assert first[6:] == low(3) + code + session.bytes + agent.bytes
-        retry, _ = self.sock.recvfrom(2048)
-        assert retry[1:] == first[1:] and retry[0] == 0x60
+        if not self.second:
+            retry, _ = self.sock.recvfrom(2048)
+            assert retry[1:] == first[1:] and retry[0] == 0x60
         self.send(low(65531) + b"\1" + pack("<I", 1))
         while True:
-            packet, _ = self.sock.recvfrom(2048)
+            try:
+                packet, _ = self.sock.recvfrom(2048)
+            except ConnectionError:
+                return
             body = packet[6:]
             if packet[0] & 0x40:
                 self.send(b"\2\0" + packet[1:5] + b"\1", 0x10)
-            if body == low(249) + identity + code:
+            if body.startswith(low(80) + identity):
+                assert body[38:44] == b"Howdy\0"
+                self.messages.add("chat")
+            elif body.startswith(low(254) + identity):
+                assert body[37:53] in (assets.friend.bytes, assets.group.bytes)
+                self.messages.add("im" if body[86] == 0 else "group")
+            elif body.startswith(low(117) + identity):
+                self.messages.add("touch")
+            elif body.startswith(b"\xff\x01" + identity):
+                assert len(body) == 146
+                self.messages.add("create")
+            elif body.startswith(b"\xff\x02" + identity):
+                self.messages.add("edit")
+            elif body.startswith(b"\x06" + identity):
+                self.send(b"\x15" + body[33:49] + bytes(25))
+            elif body == b"\x07" + identity:
+                self.messages.add("sit")
+            elif body.startswith(low(383) + identity):
+                assert body[36:] == b"\1" + assets.item.bytes + b"\4"
+                self.messages.add("wear")
+            elif body.startswith(low(273) + identity):
+                self.messages.add("folder")
+            elif body.startswith(low(395) + identity):
+                self.messages.add("attach")
+            elif body.startswith(low(397) + agent.bytes):
+                self.messages.add("detach")
+            elif body.startswith(low(407)):
+                self.messages.add("map")
+            elif body.startswith(low(63) + identity):
+                self.messages.add("teleport")
+            elif body == low(249) + identity + code:
                 self.region()
             elif body == low(149) + identity + bytes(4):
                 self.replies += 1
@@ -126,6 +191,8 @@ class Simulator(threading.Thread):
                 self.updates += 1
                 flags, = struct.unpack_from("<I", body, 110)
                 self.controls.append(flags)
+                if flags & 65536:
+                    self.messages.add("stand")
                 if flags & 1:
                     self.x += .14
                     self.send(position(self.x))

@@ -3,6 +3,8 @@
 
 #import "SCSimulator.h"
 #import "SCWire.h"
+#import "SCProtocol.h"
+#include <uuid/uuid.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <math.h>
@@ -29,12 +31,21 @@ now(void)
   return value.tv_sec + value.tv_nsec * 1e-9;
 }
 
-static BOOL
-uuidBytes(NSString *string, uint8_t *bytes)
+NSString *
+SCUUID(const uint8_t *data)
+{
+  char name[37];
+
+  uuid_unparse_lower(data, name);
+  return [NSString stringWithUTF8String: name];
+}
+
+BOOL
+SCBytes(NSString *string, uint8_t *bytes)
 {
   int i, j = 0;
 
-  if ([string length] != 36)
+  if (![string isKindOfClass: [NSString class]] || [string length] != 36)
     return NO;
   memset(bytes, 0, 16);
   for (i = 0; i < 36; i++)
@@ -124,14 +135,23 @@ networkID(const uint8_t *p)
       || inet_pton(AF_INET, [ip UTF8String], &address.sin_addr) != 1
       || port < 1 || port > 65535 || !code || code > UINT32_MAX
       || code < INT32_MIN
-      || !uuidBytes([session objectForKey: @"agent_id"], _identity)
-      || !uuidBytes([session objectForKey: @"session_id"], _identity + 16)
+      || !SCBytes([session objectForKey: @"agent_id"], _identity)
+      || !SCBytes([session objectForKey: @"session_id"], _identity + 16)
       || (_socket = socket(AF_INET, SOCK_DGRAM, 0)) < 0
       || connect(_socket, (struct sockaddr *)&address, sizeof(address)) < 0)
     {
       RELEASE(self);
       return nil;
     }
+  ASSIGN(login, session);
+  friends = [[NSMutableDictionary alloc] init];
+  groups = [[NSMutableDictionary alloc] init];
+  joinedGroups = [[NSMutableSet alloc] init];
+  history = [[NSMutableArray alloc] init];
+  folders = [[NSMutableDictionary alloc] init];
+  items = [[NSMutableDictionary alloc] init];
+  regions = [[NSMutableDictionary alloc] init];
+  wearables = [[NSMutableDictionary alloc] init];
   _scene = [[SCScene alloc] init];
   memcpy(_scene->agent, _identity, 16);
   _pending = [[NSMutableDictionary alloc] init];
@@ -155,9 +175,28 @@ networkID(const uint8_t *p)
     }
 }
 
+- (void) leaveRegion
+{
+  _moving = NO;
+  [self logout];
+}
+
 - (void) dealloc
 {
   [self logout];
+  DESTROY(friends);
+  DESTROY(groups);
+  DESTROY(joinedGroups);
+  DESTROY(history);
+  DESTROY(folders);
+  DESTROY(items);
+  DESTROY(folder);
+  DESTROY(notice);
+  DESTROY(wearables);
+  DESTROY(regions);
+  DESTROY(login);
+  DESTROY(capabilities);
+  DESTROY(destination);
   DESTROY(_pending);
   DESTROY(_scene);
   DESTROY(_region);
@@ -217,8 +256,9 @@ networkID(const uint8_t *p)
   [_scene camera: camera time: [NSDate timeIntervalSinceReferenceDate]];
   for (i = 0; i < 12; i++)
     writeFloat(data + 57 + 4 * i, camera[i]);
-  writeFloat(data + 105, 192);
+  writeFloat(data + 105, _scene->drawDistance);
   _sentControls = _scene->controls;
+  _scene->controls &= ~65536U;
   write32(data + 109, _sentControls);
   [self send: AgentUpdate data: data length: sizeof(data) reliable: NO];
 }
@@ -283,6 +323,13 @@ networkID(const uint8_t *p)
                   _scene->heading = atan2f(y, x);
               }
             _scene->dirty = YES;
+            if (n >= 64)
+              {
+                mapX = read32(p + 60) / 256;
+                mapY = read32(p + 56) / 256;
+              }
+            if (!_arrived)
+              [self setup];
             _arrived = YES;
             [self throttle];
           }
@@ -310,7 +357,11 @@ networkID(const uint8_t *p)
       case Close:
       case Kick:
       case LogoutReply:
-        ASSIGN(_error, @"The simulator closed the connection.");
+        if (!destination)
+          ASSIGN(_error, @"The simulator closed the connection.");
+        break;
+      default:
+        [self incoming: message bytes: p size: n];
         break;
     }
 }
@@ -417,10 +468,10 @@ networkID(const uint8_t *p)
     }
   if (t - _retry > 2)
     {
-      NSEnumerator *items = [[_pending allKeys] objectEnumerator];
+      NSEnumerator *pendingKeys = [[_pending allKeys] objectEnumerator];
       NSNumber *key;
 
-      while ((key = [items nextObject]))
+      while ((key = [pendingKeys nextObject]))
         {
           NSArray *entry = [_pending objectForKey: key];
           NSData *packet = [entry objectAtIndex: 0];
@@ -437,6 +488,8 @@ networkID(const uint8_t *p)
       int turn = !!(_scene->controls & SCTurnLeft)
                - !!(_scene->controls & SCTurnRight);
 
+      if (_scene->simulatorSun && _lastPoll)
+        _scene->phase += 2*M_PI*MIN(.1,t-_lastPoll)/_scene->dayLength;
       _scene->heading = remainder(_scene->heading
         + turn * 2.4 * MIN(.1, t - _lastPoll), 2 * M_PI);
     }

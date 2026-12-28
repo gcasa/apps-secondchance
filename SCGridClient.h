@@ -15,7 +15,7 @@
 - (id) initWithGrid: (NSString *)grid allowHTTP: (BOOL)allowHTTP;
 - (NSString *) endpoint;
 
-/* Returns scalar login fields, excluding nested inventory and other lists. */
+/* Includes the inventory skeleton, root and buddy list when supplied. */
 - (NSDictionary *) loginFirst: (NSString *)first
                          last: (NSString *)last
                      password: (NSString *)password
